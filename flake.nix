@@ -58,18 +58,23 @@
           mail = import ./nixos/modules/mail;
           openbao = import ./nixos/modules/openbao;
           forgejo = import ./nixos/modules/forgejo;
+          # Manifest schema module
+          manifest = import ./nixos/modules/manifest/default.nix;
         };
 
         # Dynamically generate NixOS configurations from manifest
         nixosConfigurations = let
           # Import the manifest
-          manifest = import ./nixos/service-manifest.nix;
+          manifestData = import ./nixos/service-manifest.nix;
           
           # Helper function to create a NixOS configuration for a service
           mkServiceConfig = serviceName: serviceConfig: let
             # Base modules for all services
             baseModules = [
-              (import ./nixos/hosts/nixmox-host.nix { inherit manifest; inherit serviceName; })
+              (import ./nixos/hosts/nixmox-host.nix { inherit serviceName; manifest = manifestData; })
+              # Include the manifest schema and data
+              ./nixos/modules/manifest/default.nix
+              ({ ... }: { nixmox.manifest = manifestData; })
             ];
             
             # No special cases needed - OCI is now the default
@@ -81,12 +86,12 @@
             inputs.nixpkgs.lib.nixosSystem {
               system = "x86_64-linux";
               modules = allModules;
-              specialArgs = { inherit inputs; inherit manifest; };
+              specialArgs = { inherit inputs; manifest = manifestData; };
             };
           
           # Get all enabled services from manifest
           enabledServices = let
-            allServices = (manifest.core_services or {}) // (manifest.services or {});
+            allServices = (manifestData.core_services or {}) // (manifestData.services or {});
             enabledNames = builtins.attrNames (builtins.removeAttrs allServices 
               (builtins.filter (name: !(allServices.${name}.enable or false)) (builtins.attrNames allServices))
             );
@@ -112,4 +117,4 @@
         };
       };
     });
-} 
+}

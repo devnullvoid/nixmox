@@ -3,108 +3,152 @@
 # Usage: nix eval -f terraform/terraform-manifest.nix --json
 
 let
-  # Import the service manifest
-  manifest = import ../nixos/service-manifest.nix;
+  pkgs = import <nixpkgs> {};
+  lib = pkgs.lib;
+
+  # Import the service manifest data
+  manifestData = import ../nixos/service-manifest.nix;
+
+  # Import the schema module
+  schemaModule = import ../nixos/modules/manifest/default.nix;
+
+  # Evaluate the manifest against the schema
+  # This ensures that what Terraform sees is validated and has defaults applied
+  eval = lib.evalModules {
+    modules = [
+      schemaModule
+      {
+        nixmox.manifest = manifestData;
+      }
+    ];
+  };
+
+  # The validated manifest configuration
+  manifest = eval.config.nixmox.manifest;
 
   # Extract network configuration
-  network = manifest.network or {};
+  network = manifest.network;
 
   # Extract core services (Phase 1)
-  coreServices = manifest.core_services or {};
+  coreServices = manifest.core_services;
 
   # Extract application services (Phase 2 & 3)
-  appServices = manifest.services or {};
+  appServices = manifest.services;
 
   # All services combined - no more phases, just all services
   allServices = coreServices // appServices;
 
   # Convert container specs to JSON strings
   containersToJson = services: builtins.toJSON (builtins.mapAttrs (serviceName: serviceConfig: {
-    vmid = serviceConfig.vmid or 900;
-    hostname = serviceConfig.hostname or "${serviceName}.${network.domain or "nixmox.lan"}";
-    cores = if serviceConfig.resources or {} ? cores then serviceConfig.resources.cores else 2;
-    memory = if serviceConfig.resources or {} ? memory then serviceConfig.resources.memory else 2048;
-    disk_gb = if serviceConfig.resources or {} ? disk_gb then serviceConfig.resources.disk_gb else 16;
+    vmid = serviceConfig.vmid;
+    hostname = serviceConfig.hostname;
+    cores = serviceConfig.resources.cores;
+    memory = serviceConfig.resources.memory;
+    disk_gb = serviceConfig.resources.disk_gb;
     ip = serviceConfig.ip;
-    gw = network.gateway or "192.168.99.1";
-    vlan_tag = toString (network.vlan_tag or 99);
-    onboot = serviceConfig.onboot or true;
-    start = serviceConfig.start or true;
+    gw = network.gateway;
+    vlan_tag = toString network.vlan_tag;
+    onboot = serviceConfig.onboot;
+    start = serviceConfig.start;
   }) services);
 
   # Convert network config to JSON string
   networkToJson = builtins.toJSON {
-    dns_server = network.dns_server or "192.168.99.13";
-    gateway = network.gateway or "192.168.99.1";
-    network_cidr = network.network_cidr or "192.168.99.0/24";
-    vlan_tag = network.vlan_tag or 99;
-    domain = network.domain or "nixmox.lan";
-    ssh_keys = network.ssh_keys or {};
+    dns_server = network.dns_server;
+    gateway = network.gateway;
+    network_cidr = network.network_cidr;
+    vlan_tag = network.vlan_tag;
+    domain = network.domain;
+    ssh_keys = network.ssh_keys;
   };
 
   # Convert DNS records to JSON string
   dnsRecordsToJson = builtins.toJSON (builtins.mapAttrs (name: config: {
-    domain = config.hostname or "${name}.${network.domain or "nixmox.lan"}";
+    domain = config.hostname;
     ip = config.ip;
   }) allServices);
+
+  # Helper to get domain for a service
+  getServiceDomain = name: config:
+    if config.interface.proxy != null then
+        # Check if proxy is a single config (has domain) or attrs of configs
+        if config.interface.proxy ? domain then
+             config.interface.proxy.domain
+        else if config.interface.proxy ? grafana then
+             config.interface.proxy.grafana.domain # Fallback for monitoring special case
+        else
+             config.hostname
+    else
+        config.hostname;
 
   # Generate OIDC application configurations from manifest
   generateOIDCApps = builtins.toJSON (builtins.listToAttrs (map (name: {
     name = name;
     value = let 
       config = allServices.${name};
-      # Determine the correct domain for this service
-      serviceDomain = if config.interface.proxy ? domain then config.interface.proxy.domain
-                     else if config.interface.proxy ? grafana then config.interface.proxy.grafana.domain
-                     else config.hostname or "${name}.nixmox.lan";
+      serviceDomain = getServiceDomain name config;
     in {
       name = name;
       domain = serviceDomain;
-      oidc_client_id = config.interface.auth.oidc.client_id or "${name}-oidc";
-      oidc_client_type = config.interface.auth.oidc.client_type or "confidential";
-      oidc_scopes = config.interface.auth.oidc.scopes or ["openid" "email" "profile"];
-      redirect_uris = config.interface.auth.oidc.redirect_uris or ["https://${serviceDomain}/oidc/callback"];
+      oidc_client_id = config.interface.auth.oidc.client_id;
+      oidc_client_type = config.interface.auth.oidc.client_type;
+      oidc_scopes = config.interface.auth.oidc.scopes;
+      redirect_uris = config.interface.auth.oidc.redirect_uris;
       launch_url = "https://${serviceDomain}";
       open_in_new_tab = true;
     };
   }) (builtins.filter (name:
     let config = allServices.${name} or {}; in
-    (config.interface.auth or null) != null &&
-    (config.interface.auth.type or "") == "oidc"
+    (config.interface.auth != null) &&
+    (config.interface.auth.type == "oidc") &&
+    (config.interface.auth.oidc != null)
   ) (builtins.attrNames allServices))));
 
   # Generate Proxy provider configurations from manifest
   generateProxyApps = builtins.toJSON (builtins.listToAttrs (builtins.concatMap (name: 
-    let config = allServices.${name}; in
-    builtins.map (proxyName: {
-      name = "${name}-${proxyName}";
-      value = let 
-        proxyConfig = config.interface.proxy.${proxyName};
-        serviceDomain = proxyConfig.domain or "${proxyName}.nixmox.lan";
-      in {
-        name = "${name}-${proxyName}";
-        domain = serviceDomain;
-        external_host = "https://${serviceDomain}";
-        launch_url = "https://${serviceDomain}";
-        open_in_new_tab = true;
-      };
-    }) (builtins.filter (proxyName:
-      let proxyConfig = config.interface.proxy.${proxyName} or {}; in
-      (proxyConfig.auth or {}).type or "" == "forward_auth"
-    ) (builtins.attrNames (config.interface.proxy or {})))
-  ) (builtins.filter (name:
-    let config = allServices.${name} or {}; in
-    (config.interface.proxy or null) != null &&
-    (builtins.any (proxyName: 
-      let proxyConfig = config.interface.proxy.${proxyName} or {}; in
-      (proxyConfig.auth or {}).type or "" == "forward_auth"
-    ) (builtins.attrNames (config.interface.proxy or {})))
-  ) (builtins.attrNames allServices))));
+    let
+        config = allServices.${name};
+        proxy = config.interface.proxy;
+    in
+    if proxy == null then [] else
+    # If single proxy
+    if proxy ? domain then
+       (if (proxy.auth != null && proxy.auth.type == "forward_auth") then
+        [{
+          name = name;
+          value = {
+            name = name;
+            domain = proxy.domain;
+            external_host = "https://${proxy.domain}";
+            launch_url = "https://${proxy.domain}";
+            open_in_new_tab = true;
+          };
+        }]
+        else [])
+    # If multi proxy
+    else
+        builtins.map (proxyName: {
+          name = "${name}-${proxyName}";
+          value = let
+            proxyConfig = proxy.${proxyName};
+            serviceDomain = proxyConfig.domain;
+          in {
+            name = "${name}-${proxyName}";
+            domain = serviceDomain;
+            external_host = "https://${serviceDomain}";
+            launch_url = "https://${serviceDomain}";
+            open_in_new_tab = true;
+          };
+        }) (builtins.filter (proxyName:
+          let proxyConfig = proxy.${proxyName}; in
+          (proxyConfig.auth != null && proxyConfig.auth.type == "forward_auth")
+        ) (builtins.attrNames proxy))
+  ) (builtins.attrNames allServices)));
 
   # Generate outpost configuration from manifest
   generateOutpostConfig = builtins.toJSON {
-    ldap = if network ? outposts && network.outposts ? ldap then network.outposts.ldap else {};
-    radius = (if network ? outposts && network.outposts ? radius then network.outposts.radius else {}) // {
+    ldap = network.outposts.ldap or {};
+    radius = (network.outposts.radius or {}) // {
       client_networks = "192.168.99.0/24";
       shared_secret = "changeme-radius-secret";
     };
@@ -127,10 +171,10 @@ in {
   phase3_count = toString (builtins.length (builtins.attrNames appServices));
 
   # Network info
-  network_domain = network.domain or "nixmox.lan";
-  network_cidr = network.network_cidr or "192.168.99.0/24";
-  network_gateway = network.gateway or "192.168.99.1";
-  network_vlan = toString (network.vlan_tag or 99);
+  network_domain = network.domain;
+  network_cidr = network.network_cidr;
+  network_gateway = network.gateway;
+  network_vlan = toString network.vlan_tag;
 
   # Authentik configurations
   oidc_apps = generateOIDCApps;

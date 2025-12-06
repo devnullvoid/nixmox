@@ -1,40 +1,48 @@
-{ config, pkgs, lib, manifest, ... }:
+{ config, pkgs, lib, ... }:
 
 with lib;
 
 let
   cfg = config.services.nixmox.caddy;
   
+  # Use the validated manifest from config
+  manifestConfig = config.nixmox.manifest;
+
   # Get network configuration from manifest
-  network = manifest.network or {};
-  baseDomain = cfg.domain or (network.domain or "nixmox.lan");
+  network = manifestConfig.network;
+  baseDomain = cfg.domain; # Default is already nixmox.lan from manifest default or option default
   
   # Get Authentik configuration from manifest
-  authentikConfig = manifest.core_services.authentik or {};
+  authentikConfig = manifestConfig.core_services.authentik or {};
   authentikDomain = cfg.authentikDomain or (authentikConfig.hostname or "authentik") + "." + baseDomain;
   authentikUpstream = cfg.authentikUpstream or (authentikConfig.ip or "192.168.99.12") + ":9000";
 
   # Helper function to get service config from manifest
   getServiceConfig = serviceName: 
-    manifest.services.${serviceName} or manifest.core_services.${serviceName} or {};
+    manifestConfig.services.${serviceName} or manifestConfig.core_services.${serviceName} or {};
   
   # Helper function to build service proxy configuration
   mkServiceConfig = serviceName: serviceConfig:
     let
       # Get proxy configuration from manifest
-      proxy = serviceConfig.interface.proxy or {};
+      proxy = serviceConfig.interface.proxy;
       # Get authentication configuration from manifest
-      auth = serviceConfig.interface.auth or {};
+      auth = serviceConfig.interface.auth;
       
-      # Check if this is a multi-proxy service (proxy is an attrset with multiple entries)
-      isMultiProxy = proxy != {} && builtins.isAttrs proxy && !(proxy ? domain);
+      # Check if this is a multi-proxy service (proxy is an attrset with multiple entries and no domain)
+      # In the new schema, proxy can be either a proxySubmodule (which has domain) or an attrs of proxySubmodule.
+      # proxySubmodule has 'domain', 'path', etc.
+      # If it's an attrs of proxySubmodule, the values are the proxy configs.
+      # We check if it has a 'domain' attribute.
+      isSingleProxy = proxy != null && (proxy ? domain);
+      isMultiProxy = proxy != null && !isSingleProxy;
       
       # For single-proxy services, use the existing logic
-      singleProxyResult = if !isMultiProxy then
+      singleProxyResult = if isSingleProxy then
         let
           # Determine auth modes based on manifest
-          useForwardAuth = (auth.type or "") == "forward_auth";
-          useOidc = (auth.type or "") == "oidc" && (auth.provider or "") == "authentik";
+          useForwardAuth = auth != null && (auth.type or "") == "forward_auth";
+          useOidc = auth != null && (auth.type or "") == "oidc" && (auth.provider or "") == "authentik";
           
           # Parse upstream field to extract host and port
           parseUpstream = upstream:
@@ -54,7 +62,7 @@ let
           backend = upstreamInfo.host;
           
           # Get domain from manifest
-          domain = proxy.domain or "${serviceName}.${baseDomain}";
+          domain = proxy.domain;
           
           # Get port from manifest (prefer parsed upstream port, fallback to proxy.port, then default to 80)
           port = upstreamInfo.port;
@@ -63,8 +71,11 @@ let
           skipDefaultProxy = (proxy.path or "/") != "/";
           
           # Resolve forward_auth upstream (defaults to authentik IP:9000 from manifest if available)
-          authentikCore = manifest.core_services.authentik or {};
-          forwardAuthUpstream = (auth.forward_auth_upstream or "http://${(authentikCore.ip or "")}${lib.optionalString (authentikCore ? ip) ":9000"}");
+          authentikCore = manifestConfig.core_services.authentik or {};
+
+          forwardAuthUpstream = if auth != null && auth.forward_auth_upstream != null
+            then auth.forward_auth_upstream
+            else "http://${(authentikCore.ip or "")}${lib.optionalString (authentikCore ? ip) ":9000"}";
           
           # Common security headers for all services
           securityHeaders = ''
@@ -134,7 +145,7 @@ let
   # Generate services configuration from manifest
   servicesConfig = builtins.mapAttrs mkServiceConfig (
     # Combine core services and application services
-    (manifest.core_services or {}) // (manifest.services or {})
+    (manifestConfig.core_services or {}) // (manifestConfig.services or {})
   );
   
   # Filter out null results (multi-proxy services)
@@ -143,10 +154,11 @@ let
   # Generate multi-proxy services configuration
   multiProxyServicesConfig = builtins.mapAttrs (serviceName: serviceConfig:
     let
-      proxy = serviceConfig.interface.proxy or {};
+      proxy = serviceConfig.interface.proxy;
       
       # Check if this is a multi-proxy service
-      isMultiProxy = proxy != {} && builtins.isAttrs proxy && !(proxy ? domain);
+      isSingleProxy = proxy != null && (proxy ? domain);
+      isMultiProxy = proxy != null && !isSingleProxy;
       
       # Parse upstream field to extract host and port
       parseUpstream = upstream:
@@ -174,15 +186,17 @@ let
             manifestExtraConfig = proxyEntry.extra_config or "";
             
             # Get auth configuration from individual proxy entry
-            proxyAuth = proxyEntry.auth or {};
+            proxyAuth = proxyEntry.auth;
             
             # Check if this service uses forward auth or OIDC
-            useForwardAuth = (proxyAuth.type or "") == "forward_auth";
-            useOidc = (proxyAuth.type or "") == "oidc";
+            useForwardAuth = proxyAuth != null && (proxyAuth.type or "") == "forward_auth";
+            useOidc = proxyAuth != null && (proxyAuth.type or "") == "oidc";
             
             # Resolve forward_auth upstream (defaults to authentik IP:9000 from manifest if available)
-            authentikCore = manifest.core_services.authentik or {};
-            forwardAuthUpstream = (proxyAuth.forward_auth_upstream or "http://${(authentikCore.ip or "")}${lib.optionalString (authentikCore ? ip) ":9000"}");
+            authentikCore = manifestConfig.core_services.authentik or {};
+            forwardAuthUpstream = if proxyAuth != null && proxyAuth.forward_auth_upstream != null
+              then proxyAuth.forward_auth_upstream
+              else "http://${(authentikCore.ip or "")}${lib.optionalString (authentikCore ? ip) ":9000"}";
             
             # Common security headers for all services
             securityHeaders = ''
@@ -243,9 +257,9 @@ let
   ) (
     # Only process services that have multi-proxy configurations
     lib.filterAttrs (serviceName: serviceConfig:
-      let proxy = serviceConfig.interface.proxy or {};
-      in proxy != {} && builtins.isAttrs proxy && !(proxy ? domain)
-    ) (manifest.core_services or {}) // (manifest.services or {})
+      let proxy = serviceConfig.interface.proxy;
+      in proxy != null && !(proxy ? domain)
+    ) (manifestConfig.core_services or {} // manifestConfig.services or {})
   );
 in {
   imports = [
@@ -554,7 +568,7 @@ in {
         // Loki client for Caddy log forwarding
         loki.write "caddy_loki" {
           endpoint {
-            url = "http://${manifest.services.monitoring.ip or "192.168.99.18"}:3100/loki/api/v1/push"
+            url = "http://${manifestConfig.services.monitoring.ip or "192.168.99.18"}:3100/loki/api/v1/push"
           }
         }
         
